@@ -4,6 +4,24 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 the project follows [Semantic Versioning](https://semver.org/). The control protocol, the spool format and the manifest
 are the public contract: a breaking change to any of them is a major version.
 
+## [1.1.2] - 2026-12-22
+
+### Fixed
+
+- H.264 video capture (`video/H264`, Constrained Baseline and High, with in-band SPS/PPS and no `sprop-parameter-sets` in
+  `rtpParameters`) now parses the bitstream with `h264parse` and muxes `avc3` access units (`config-interval=-1`) into
+  Matroska. Previously `rtph264depay` linked directly into `matroskamux` without `width`/`height` caps, failing
+  negotiation (`not-negotiated`) on GStreamer 1.26; using `avc3` also rides cleanly through mid-recording resolution
+  changes (simulcast layer switches and bandwidth adaptation).
+- Keyframe detection at the UDP socket now recognises H.264 IDR frames (single NAL, STAP-A, FU-A) alongside VP8 so the
+  keyframe chase stops once an IDR arrives.
+- The compose worker stops automatic 30 s spool-scan retries for a recording after three consecutive compose failures
+  instead of retrying and publishing `failed` forever; explicit `recording-compose` wake-ups and restarts still retry
+  immediately.
+- The `build` stage of the `Dockerfile` installs `gstreamer1.0-plugins-bad`, `gstreamer1.0-plugins-ugly` and
+  `gstreamer1.0-libav` so CI and `./scripts/check.sh` run real H.264 capture and full compose tests against GStreamer
+  1.26 without changing the final runtime image.
+
 ## [1.1.1] - 2026-09-28
 
 ### Added
@@ -47,6 +65,7 @@ First public release.
 - Optional upload to any S3-compatible store; without it the recording stays in the spool.
 - A reference controller for mediasoup and an end-to-end example that needs no browser.
 
+[1.1.2]: https://github.com/scriptechn/mediasoup-recorder/releases/tag/v1.1.2
 [1.1.1]: https://github.com/scriptechn/mediasoup-recorder/releases/tag/v1.1.1
 [1.1.0]: https://github.com/scriptechn/mediasoup-recorder/releases/tag/v1.1.0
 [1.0.0]: https://github.com/scriptechn/mediasoup-recorder/releases/tag/v1.0.0

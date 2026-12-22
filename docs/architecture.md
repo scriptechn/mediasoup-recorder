@@ -154,9 +154,11 @@ hour at typical rates: about 0.5 GB per camera, 1 GB per screen share, 30 MB per
 `failed upload_failed`; the spool is kept, and an operator re-queues it by pushing the prefix to `recording-compose`
 (the worker downloads nothing it already has and uploads the missing files).
 
-**Compose failure.** J publishes `failed compose_failed` with the GStreamer error text in `failDetail`. Tracks and
+**Compose failure.** J publishes `failed compose_failed` with the GStreamer error text in `failDetail`. Automatic
+30 s spool-scan retries stop after three consecutive failures so a corrupt track does not spin forever. Tracks and
 events are already in the bucket, so nothing is lost; an operator re-queues with
-`redis-cli rpush recording-compose <prefix>` after a fix, or runs `recorder compose-local` on the folder.
+`redis-cli rpush recording-compose <prefix>` after a fix (which resets the failure count and retries immediately), or
+runs `recorder compose-local` on the folder.
 
 **Missing track file at compose.** The track is treated as camera off for its whole span and listed in
 `composite.missing`.

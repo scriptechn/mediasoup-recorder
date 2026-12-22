@@ -30,7 +30,7 @@ pub struct TrackStats {
     pub first_frame_t: Option<u64>,
     /// Frames (or audio packets) written to the file so far.
     pub frames_written: u64,
-    /// Key frames seen at the socket (VP8 only: the other codecs are not parsed and leave this at zero). The
+    /// Key frames seen at the socket (VP8 and H.264; VP9 is not parsed and leaves this at zero). The
     /// keyframe chase reads it, since a frame reaches the file only a jitter-buffer latency after it arrived.
     pub keyframes_in: u64,
     pub packets: u64,
@@ -123,6 +123,16 @@ fn codec_elements(track: &AllocateTrack) -> Result<(&'static str, gst::Caps)> {
         // Opus over RTP is always signalled as 2 channels (RFC 7587).
         caps = caps.field("encoding-params", "2");
     }
+    if mime == "video/h264" {
+        if let Some(sprop) = codec
+            .parameters
+            .get("sprop-parameter-sets")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            caps = caps.field("sprop-parameter-sets", sprop);
+        }
+    }
     Ok((depay, caps.build()))
 }
 
@@ -197,6 +207,7 @@ impl TrackPipeline {
             let trace = trace_rtp();
             let track_id = track.track_id.clone();
             let vp8 = depay_name == "rtpvp8depay";
+            let h264 = depay_name == "rtph264depay";
             rtp_src.static_pad("src").unwrap().add_probe(
                 gst::PadProbeType::BUFFER,
                 move |_, info| {
@@ -207,12 +218,19 @@ impl TrackPipeline {
                                 let seq = u16::from_be_bytes([d[2], d[3]]);
                                 arrivals.lock().unwrap()[seq as usize] =
                                     started.elapsed().as_millis() as u32 + 1;
-                                if vp8 && vp8_frame_bits(&d[rtp_payload_offset(d)..]).1 {
+                                let is_key = if vp8 {
+                                    vp8_frame_bits(&d[rtp_payload_offset(d)..]).1
+                                } else if h264 {
+                                    h264_frame_bits(&d[rtp_payload_offset(d)..]).1
+                                } else {
+                                    false
+                                };
+                                if is_key {
                                     stats.lock().unwrap().keyframes_in += 1;
                                 }
                             }
                             if trace {
-                                trace_packet("socket", &track_id, started, d, vp8);
+                                trace_packet("socket", &track_id, started, d, vp8, h264);
                             }
                         }
                     }
@@ -326,13 +344,51 @@ impl TrackPipeline {
                 // No userspace write buffer: a recorder killed mid-capture leaves everything it received on disk
                 // (a mic track is ~3 KB/s, so a buffered sink would hold many seconds of audio in memory).
                 sink.set_property_from_str("buffer-mode", "unbuffered");
-                if pipeline.add_many([&depay, &mux, &sink]).is_err()
-                    || gst::Element::link_many([&depay, &mux, &sink]).is_err()
-                {
+
+                let mut chain: Vec<gst::Element> = vec![depay.clone()];
+                if depay_name == "rtph264depay" {
+                    // rtph264depay does not parse SPS for width/height, which matroskamux requires on its video
+                    // sink pad. Emit Annex-B access units into h264parse so wait-for-keyframe stays active, and
+                    // write `avc3` with `config-interval=-1` so SPS/PPS stay in-band and mid-recording
+                    // resolution changes (simulcast / bandwidth adaptation) do not trip matroskamux's static
+                    // `codec_data` check.
+                    let Ok(in_caps) = gst::ElementFactory::make("capsfilter").build() else {
+                        on_event(PipelineEvent::Error("cannot create capsfilter".into()));
+                        return;
+                    };
+                    in_caps.set_property(
+                        "caps",
+                        gst::Caps::builder("video/x-h264")
+                            .field("stream-format", "byte-stream")
+                            .field("alignment", "au")
+                            .build(),
+                    );
+                    let Ok(parse) = gst::ElementFactory::make("h264parse").build() else {
+                        on_event(PipelineEvent::Error("cannot create h264parse".into()));
+                        return;
+                    };
+                    parse.set_property("config-interval", -1i32);
+                    let Ok(out_caps) = gst::ElementFactory::make("capsfilter").build() else {
+                        on_event(PipelineEvent::Error("cannot create capsfilter".into()));
+                        return;
+                    };
+                    out_caps.set_property(
+                        "caps",
+                        gst::Caps::builder("video/x-h264")
+                            .field("stream-format", "avc3")
+                            .field("alignment", "au")
+                            .build(),
+                    );
+                    chain.extend([in_caps, parse, out_caps]);
+                }
+                let mux_input = chain.last().unwrap().clone();
+                chain.extend([mux, sink]);
+                let refs: Vec<&gst::Element> = chain.iter().collect();
+                if pipeline.add_many(&refs).is_err() || gst::Element::link_many(&refs).is_err() {
                     on_event(PipelineEvent::Error("cannot link depay/mux/sink".into()));
                     return;
                 }
-                for e in [&depay, &mux, &sink] {
+                for e in chain.iter().rev() {
                     let _ = e.sync_state_with_parent();
                 }
                 if pad.link(&depay.static_pad("sink").unwrap()).is_err() {
@@ -343,7 +399,7 @@ impl TrackPipeline {
                     let stats = stats.clone();
                     let trace = trace_rtp();
                     let track_id = track_id_outer.clone();
-                    depay.static_pad("src").unwrap().add_probe(
+                    mux_input.static_pad("src").unwrap().add_probe(
                         gst::PadProbeType::BUFFER,
                         move |_, info| {
                             if trace {
@@ -370,6 +426,7 @@ impl TrackPipeline {
                 let track_id_for_log = track_id_outer.clone();
                 let trace = trace_rtp();
                 let vp8 = depay_name == "rtpvp8depay";
+                let h264 = depay_name == "rtph264depay";
                 let arrivals = arrivals_outer.clone();
                 let on_event = on_event.clone();
                 let last_orientation: Arc<Mutex<Option<(u16, bool)>>> = Arc::new(Mutex::new(None));
@@ -381,7 +438,7 @@ impl TrackPipeline {
                         };
                         if trace {
                             if let Ok(map) = buf.map_readable() {
-                                trace_packet("jitterbuffer", &track_id_for_log, started, map.as_slice(), vp8);
+                                trace_packet("jitterbuffer", &track_id_for_log, started, map.as_slice(), vp8, h264);
                             }
                         }
                         let (seq, ts, len, cvo) = {
@@ -685,7 +742,50 @@ fn vp8_frame_bits(p: &[u8]) -> (bool, bool) {
     (start, start && p.get(n).is_some_and(|b| b & 0x01 == 0))
 }
 
-fn trace_packet(stage: &str, track_id: &str, started: Instant, d: &[u8], vp8: bool) {
+/// H.264 RTP payload (RFC 6184): (starts a video slice, starts an IDR key frame). Covers single NAL units,
+/// STAP-A aggregation packets (common when SPS/PPS/IDR are packed together) and FU-A fragmentation units.
+pub(crate) fn h264_frame_bits(p: &[u8]) -> (bool, bool) {
+    if p.is_empty() {
+        return (false, false);
+    }
+    match p[0] & 0x1F {
+        nal @ 1..=23 => (matches!(nal, 1..=5), nal == 5),
+        24 => {
+            // STAP-A: sequence of 2-byte big-endian length-prefixed NAL units.
+            let mut i = 1;
+            let mut start = false;
+            let mut key = false;
+            while i + 2 <= p.len() {
+                let len = u16::from_be_bytes([p[i], p[i + 1]]) as usize;
+                i += 2;
+                if len == 0 || i + len > p.len() {
+                    break;
+                }
+                let nt = p[i] & 0x1F;
+                if nt == 5 {
+                    start = true;
+                    key = true;
+                } else if matches!(nt, 1..=4) {
+                    start = true;
+                }
+                i += len;
+            }
+            (start, key)
+        }
+        28 => {
+            // FU-A: S bit in FU header marks the first fragment of the NAL unit.
+            if p.len() < 2 {
+                return (false, false);
+            }
+            let start = p[1] & 0x80 != 0;
+            let nt = p[1] & 0x1F;
+            (start && matches!(nt, 1..=5), start && nt == 5)
+        }
+        _ => (false, false),
+    }
+}
+
+fn trace_packet(stage: &str, track_id: &str, started: Instant, d: &[u8], vp8: bool, h264: bool) {
     if d.len() < 12 {
         return;
     }
@@ -694,6 +794,8 @@ fn trace_packet(stage: &str, track_id: &str, started: Instant, d: &[u8], vp8: bo
     let marker = d[1] & 0x80 != 0;
     let (start, key) = if vp8 {
         vp8_frame_bits(&d[rtp_payload_offset(d)..])
+    } else if h264 {
+        h264_frame_bits(&d[rtp_payload_offset(d)..])
     } else {
         (false, false)
     };

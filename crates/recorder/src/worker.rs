@@ -18,8 +18,13 @@ use crate::spool::Manifest;
 use crate::storage::Storage;
 use crate::wire::{FailReason, RecordingStatus, StatusEvent};
 use anyhow::{anyhow, Context, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Automatic retries from the 30 s spool scan before pausing retries for a failing recording.
+/// Explicit wake-ups on Redis (`recording-compose`) always reset the counter and run immediately.
+const MAX_SCAN_FAILURES: u32 = 3;
 
 pub struct Worker {
     config: Config,
@@ -28,6 +33,8 @@ pub struct Worker {
     options: ComposeOptions,
     /// The capture role of this process, when it runs one: compose waits for its recordings to end.
     capture: Option<Arc<Capture>>,
+    /// Consecutive compose failures per recording id so a corrupt spool does not spin every 30 s forever.
+    failures: Mutex<HashMap<String, u32>>,
 }
 
 impl Worker {
@@ -62,6 +69,7 @@ impl Worker {
             policy,
             options,
             capture,
+            failures: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -80,7 +88,7 @@ impl Worker {
             None => None,
         };
         for prefix in self.scan_spool() {
-            self.job(registry.as_mut(), &prefix).await;
+            self.job(registry.as_mut(), &prefix, false).await;
         }
         let mut last_scan = std::time::Instant::now();
         loop {
@@ -105,13 +113,13 @@ impl Worker {
                 }
             };
             match woken {
-                Some(prefix) => self.job(registry.as_mut(), &prefix).await,
+                Some(prefix) => self.job(registry.as_mut(), &prefix, true).await,
                 None => {
                     // Quiet: every 30 s re-check the spool, in case a wake-up was lost while we were busy.
                     if last_scan.elapsed().as_secs() >= 30 {
                         last_scan = std::time::Instant::now();
                         for prefix in self.scan_spool() {
-                            self.job(registry.as_mut(), &prefix).await;
+                            self.job(registry.as_mut(), &prefix, false).await;
                         }
                     }
                 }
@@ -119,23 +127,11 @@ impl Worker {
         }
     }
 
-    /// Prefixes of every local spool folder with a manifest and no composite.
+    /// Prefixes of every local spool folder with a manifest and no composite, skipping recordings that
+    /// have already exhausted automatic retries.
     fn scan_spool(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.config.spool_dir) else {
-            return out;
-        };
-        for entry in entries.flatten() {
-            let manifest = entry.path().join("manifest.json");
-            if let Ok(text) = std::fs::read_to_string(&manifest) {
-                if let Ok(m) = serde_json::from_str::<Manifest>(&text) {
-                    if m.composite.is_none() {
-                        out.push(m.storage_prefix());
-                    }
-                }
-            }
-        }
-        out
+        let failures = self.failures.lock().unwrap();
+        scan_spool_dir(&self.config.spool_dir, &failures)
     }
 
     /// Blocks while a capture is live on this recorder (unless composing alongside is allowed).
@@ -157,13 +153,16 @@ impl Worker {
         }
     }
 
-    async fn job(&self, mut registry: Option<&mut Registry>, prefix: &str) {
+    async fn job(&self, mut registry: Option<&mut Registry>, prefix: &str, explicit: bool) {
         let prefix = prefix.trim_matches('/');
         if prefix.is_empty() {
             tracing::warn!("compose wake-up with an empty prefix; ignored");
             return;
         }
         let recording_id = prefix.rsplit('/').next().unwrap_or(prefix).to_string();
+        if explicit {
+            self.failures.lock().unwrap().remove(&recording_id);
+        }
         let dir = self.config.spool_dir.join(&recording_id);
         self.wait_for_quiet().await;
         // Another worker may have finished it (the wake-up went to one worker, the spool scan here saw the folder):
@@ -171,6 +170,7 @@ impl Worker {
         if let Some(storage) = &self.storage {
             match storage.is_composed(prefix).await {
                 Ok(true) => {
+                    self.failures.lock().unwrap().remove(&recording_id);
                     if dir.is_dir() {
                         tracing::info!(recording = %recording_id, "already composed elsewhere; dropping local spool");
                         if let Err(e) = std::fs::remove_dir_all(&dir) {
@@ -209,6 +209,7 @@ impl Worker {
         .await;
         match self.compose_and_upload(prefix, &dir).await {
             Ok((artifacts, duration_ms)) => {
+                self.failures.lock().unwrap().remove(&recording_id);
                 publish(
                     registry.as_deref_mut(),
                     StatusEvent::new(&recording_id, RecordingStatus::Ready)
@@ -226,7 +227,26 @@ impl Worker {
                 }
             }
             Err(e) => {
-                tracing::error!(recording = %recording_id, error = format!("{e:#}"), "compose failed");
+                let attempts = {
+                    let mut failures = self.failures.lock().unwrap();
+                    let entry = failures.entry(recording_id.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    *entry
+                };
+                tracing::error!(
+                    recording = %recording_id,
+                    attempts,
+                    max_attempts = MAX_SCAN_FAILURES,
+                    error = format!("{e:#}"),
+                    "compose failed"
+                );
+                if attempts >= MAX_SCAN_FAILURES {
+                    tracing::warn!(
+                        recording = %recording_id,
+                        attempts,
+                        "stopping automatic spool-scan retries after repeated compose failures; re-queue via recording-compose or run compose-local"
+                    );
+                }
                 publish(
                     registry.as_deref_mut(),
                     StatusEvent::new(&recording_id, RecordingStatus::Failed)
@@ -306,6 +326,26 @@ impl Worker {
     }
 }
 
+fn scan_spool_dir(spool_dir: &Path, failures: &HashMap<String, u32>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(spool_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let manifest = entry.path().join("manifest.json");
+        if let Ok(text) = std::fs::read_to_string(&manifest) {
+            if let Ok(m) = serde_json::from_str::<Manifest>(&text) {
+                if m.composite.is_none()
+                    && failures.get(&m.recording_id).copied().unwrap_or(0) < MAX_SCAN_FAILURES
+                {
+                    out.push(m.storage_prefix());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn artifact_names(m: &Manifest) -> Vec<String> {
     let mut v: Vec<String> = m.tracks.iter().map(|t| t.file.clone()).collect();
     v.push("events.jsonl".into());
@@ -363,4 +403,82 @@ pub fn compose_local(dir: &Path, policy_dir: &Path, font: &Path) -> Result<PathB
         serde_json::to_vec_pretty(&result.manifest)?,
     )?;
     Ok(result.composite)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spool::Manifest;
+    use crate::wire::{Policy as ManifestPolicy, StopReason};
+
+    fn write_pending_manifest(root: &Path, recording_id: &str) {
+        let dir = root.join(recording_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = Manifest {
+            version: 1,
+            recording_id: recording_id.into(),
+            prefix: Some(format!("acc/room/{recording_id}")),
+            scope_id: Some("room".into()),
+            call_id: None,
+            account_id: Some("acc".into()),
+            session_id: None,
+            metadata: None,
+            recorder_id: "rec-1".into(),
+            started_at: 1000,
+            title: None,
+            started_by_name: None,
+            stopped_at: 5000,
+            stop_reason: StopReason::User,
+            duration_ms: 4000,
+            policy: ManifestPolicy {
+                name: "auto".into(),
+                version: 1,
+            },
+            peers: vec![],
+            tracks: vec![],
+            composite: None,
+            thumbnail: None,
+            audio_mix: None,
+        };
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn scan_spool_stops_retrying_after_max_failures() {
+        let root =
+            std::env::temp_dir().join(format!("recorder-worker-test-{}", uuid::Uuid::new_v4()));
+        write_pending_manifest(&root, "rec-bad");
+        write_pending_manifest(&root, "rec-ok");
+
+        let mut failures = HashMap::new();
+        assert_eq!(scan_spool_dir(&root, &failures).len(), 2);
+
+        failures.insert("rec-bad".into(), MAX_SCAN_FAILURES - 1);
+        assert_eq!(scan_spool_dir(&root, &failures).len(), 2);
+
+        failures.insert("rec-bad".into(), MAX_SCAN_FAILURES);
+        let pending = scan_spool_dir(&root, &failures);
+        assert_eq!(pending, vec!["acc/room/rec-ok".to_string()]);
+
+        // An explicit wake-up clears the failure counter so operators can re-queue after a fix.
+        failures.remove("rec-bad");
+        assert_eq!(scan_spool_dir(&root, &failures).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compose_failed_status_event_has_expected_wire_fields() {
+        let ev = StatusEvent::new("rec-123", RecordingStatus::Failed)
+            .failed(FailReason::ComposeFailed, "matroskademux error".into());
+        let json: serde_json::Value = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["recordingId"], "rec-123");
+        assert_eq!(json["status"], "failed");
+        assert_eq!(json["failReason"], "compose_failed");
+        assert_eq!(json["failDetail"], "matroskademux error");
+    }
 }

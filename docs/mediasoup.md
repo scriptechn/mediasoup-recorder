@@ -9,7 +9,9 @@ Consume for the recorder with capabilities derived from the router's, not the br
 
 - Codecs: `video/VP8`, `video/VP9`, `video/H264`, `audio/opus`, each with `rtcpFeedback` set to `nack`, `nack pli`,
   `ccm fir` for video and `nack` for audio. No `transport-cc`, no `goog-remb`: there is no bandwidth estimation on a
-  plain transport.
+  plain transport. H.264 Constrained Baseline and High profiles with in-band SPS/PPS (`packetization-mode=1`, with or
+  without `sprop-parameter-sets`) are parsed during capture (`h264parse`, `avc3`) so mid-recording resolution changes
+  and browser/mobile streams compose cleanly.
 - **No RTX codec.** Without one mediasoup answers a NACK with the original packet (`RtpStreamSend::ReceiveNack`), which
   the recorder's jitter buffer takes as a late arrival. With RTX negotiated the resend is RTX-wrapped and the recorder,
   which has no RTX receiver, drops it.
