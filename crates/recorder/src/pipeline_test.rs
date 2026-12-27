@@ -818,14 +818,24 @@ fn h264_mid_recording_resolution_change_captures_and_composes() {
     .expect("track pipeline");
     pipeline.connect_rtcp("127.0.0.1", rtcp_port);
 
-    // 320x180 (30 frames) -> 640x360 (30 frames) on the same SSRC, like a simulcast layer switch.
+    // 320x180 <-> 640x360 on the same SSRC, like simulcast layer switches. Phones label their small pictures bt601
+    // and their large ones bt709, which matroskamux refuses only some of the times, hence nine switches.
+    let layers = [(320, 180, "bt601"), (640, 360, "bt709")];
+    let segments: Vec<_> = layers.iter().cycle().take(10).collect();
+    let sources: String = segments
+        .iter()
+        .map(|(width, height, colorimetry)| {
+            format!(
+                "videotestsrc num-buffers=10 pattern=ball \
+                 ! video/x-raw,width={width},height={height},framerate=30/1,colorimetry={colorimetry} \
+                 ! x264enc tune=zerolatency byte-stream=true key-int-max=15 \
+                 ! video/x-h264,profile=constrained-baseline ! c. "
+            )
+        })
+        .collect();
     run_sender(&format!(
         "concat name=c ! rtph264pay pt=102 ssrc=573785173 mtu=1200 config-interval=-1 \
-         ! udpsink host=127.0.0.1 port={rtp_port} sync=true \
-         videotestsrc num-buffers=30 pattern=ball ! video/x-raw,width=320,height=180,framerate=30/1 \
-         ! x264enc tune=zerolatency byte-stream=true key-int-max=15 ! video/x-h264,profile=constrained-baseline ! c. \
-         videotestsrc num-buffers=30 pattern=ball ! video/x-raw,width=640,height=360,framerate=30/1 \
-         ! x264enc tune=zerolatency byte-stream=true key-int-max=15 ! video/x-h264,profile=constrained-baseline ! c."
+         ! udpsink host=127.0.0.1 port={rtp_port} sync=true {sources}"
     ));
     pipeline.mark_stopping();
     std::thread::sleep(Duration::from_millis(600));
@@ -841,12 +851,12 @@ fn h264_mid_recording_resolution_change_captures_and_composes() {
     );
 
     let (decoded, sizes) = decode_h264_webm(&file);
-    assert!(decoded >= 55, "decoded across resolution switch: {decoded}");
-    assert_eq!(
-        sizes,
-        vec![(320, 180), (640, 360)],
-        "both resolutions must decode cleanly"
+    assert!(
+        decoded >= 95,
+        "decoded across resolution switches: {decoded}"
     );
+    let sent: Vec<_> = segments.iter().map(|(w, h, _)| (*w, *h)).collect();
+    assert_eq!(sizes, sent, "every resolution must decode cleanly");
 
     let duration_ms = pipeline.stats.lock().unwrap().end_t.max(2000);
     let tm = track_manifest_from(&track, rel, &file, &pipeline);
@@ -854,7 +864,7 @@ fn h264_mid_recording_resolution_change_captures_and_composes() {
     let composed =
         compose(&dir, &test_policy(), &test_compose_options()).expect("compose resolution switch");
     let (mp4_video, _) = decode_mp4_streams(&composed.composite);
-    assert!(mp4_video >= 50, "composed mp4 frames: {mp4_video}");
+    assert!(mp4_video >= 80, "composed mp4 frames: {mp4_video}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

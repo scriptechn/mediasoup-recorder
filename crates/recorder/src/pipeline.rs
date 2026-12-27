@@ -391,6 +391,22 @@ impl TrackPipeline {
                 for e in chain.iter().rev() {
                     let _ = e.sync_state_with_parent();
                 }
+                if is_video {
+                    // matroskamux fixes the caps in the file header and errors when some of them change, which
+                    // ends the track: a phone's small simulcast layers are bt601 and its large ones bt709. What
+                    // changes is in the bitstream too (VP8 frame header, in-band SPS), where decoders read it, so
+                    // the muxer only sees the first caps.
+                    let has_caps = AtomicBool::new(false);
+                    mux_input.static_pad("src").unwrap().add_probe(
+                        gst::PadProbeType::EVENT_DOWNSTREAM,
+                        move |_, info| match info.event().map(|e| e.type_()) {
+                            Some(gst::EventType::Caps) if has_caps.swap(true, Ordering::Relaxed) => {
+                                gst::PadProbeReturn::Drop
+                            }
+                            _ => gst::PadProbeReturn::Ok,
+                        },
+                    );
+                }
                 if pad.link(&depay.static_pad("sink").unwrap()).is_err() {
                     on_event(PipelineEvent::Error("cannot link rtpbin to depay".into()));
                     return;
